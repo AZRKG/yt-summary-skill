@@ -1,43 +1,43 @@
 ---
 name: yt-summary
-description: 유튜브 링크를 받아 로컬(RTX 5060, Whisper + Qwen3.5-9B)에서 전사·요약한 뒤 클라우드 모델이 검토해 통합 정리한다. "유튜브 영상 분석/요약/정리해줘", 유튜브 링크와 함께 내용 정리를 요청할 때 사용.
+description: Transcribes and summarizes YouTube links locally (NVIDIA GPU, Whisper + Qwen3.5-9B), then a cloud model reviews and consolidates the result. Use when asked to analyze, summarize or organize a YouTube video, e.g. "유튜브 영상 분석/요약/정리해줘", or when a YouTube link comes with a request to organize its content.
 ---
 
-# 유튜브 영상 분석 (로컬 전사·요약 + 클라우드 검토)
+# YouTube video analysis (local transcription and summary + cloud review)
 
-원칙: 로컬에서 할 수 있는 일은 로컬에서 한다. 클라우드 모델은 마지막 검토와 통합에 쓴다.
+Principle: whatever can be done locally is done locally. The cloud model is used for the final review and consolidation.
 
-## 1. 로컬 처리
+## 1. Local processing
 
 ```powershell
-yt-summary "<링크1>" "<링크2>"
+yt-summary "<url1>" "<url2>"
 ```
 
-- 링크는 반드시 따옴표로 감싼다(`&` 때문).
-- 긴 영상은 10분을 넘길 수 있으므로 백그라운드로 실행한다. 참고: 108분 영상의 전사는 약 6분.
-- 결과: `~/yt-summary/<영상ID>/summary.md`, `transcript.txt`. 영상이 2개 이상이면 `combined-*.md`(입력이 길면 생략됨).
-- 옵션: `--auto`(유튜브 자동 자막, 빠르지만 이름이 틀리고 빠지는 구간이 있음), `--whisper`(수동 자막 무시), `--out <폴더>`.
-- 스크립트: `~/tools/yt-summary/yt_summary.py`. 이전에 만든 결과가 있으면 다시 돌리지 않고 쓴다.
+- Always quote URLs (because of `&`).
+- Long videos can take more than 10 minutes, so run in the background. For reference, transcribing a 108-minute video took about 6 minutes.
+- Output: `~/yt-summary/<video-id>/summary.md` and `transcript.txt`. With two or more videos, also `combined-*.md` (skipped if the input is too long).
+- Options: `--auto` (YouTube auto captions: faster, but names come out wrong and passages go missing), `--whisper` (ignore manual subtitles), `--out <dir>`.
+- Script: `~/tools/yt-summary/yt_summary.py`. If results from an earlier run exist, use them instead of running again.
 
-## 2. 클라우드 검토
+## 2. Cloud review
 
-기본은 `summary.md`만 읽는다(토큰 절약). 아래 경우에는 `transcript.txt`의 해당 부분을 확인하고, 얼마나 읽었는지 사용자에게 알린다.
+By default read only `summary.md` (saves tokens). In the cases below, check the relevant parts of `transcript.txt` and tell the user how much you read.
 
-- 요약이 잘렸거나("출력 길이 한도" 경고) 시간표 나열로 망가진 경우. 긴 영상에서 잘 생긴다.
-- 사실이 뒤집힌 듯하거나, 고유명사·용어가 이상한 경우(음성 인식 오류).
-- 특정 인물의 견해를 정리하는 경우. 인용은 전사에서 확인한다.
+- The summary is truncated (output length limit warning) or has collapsed into a timetable-like list. This tends to happen with long videos.
+- A statement seems to say the opposite of what was meant, or names and terms look odd (speech recognition errors).
+- You are summarizing a specific person's views. Verify quotes against the transcript.
 
-몰아보기·대담 영상은 **화자가 여러 명인지 먼저 확인한다.** 설명란과 챕터를 본다.
+For compilation or conversation videos, **first check whether there is more than one speaker.** Look at the description and chapters.
 
 ```bash
-yt-dlp --js-runtimes node --skip-download --print "%(description)s" --print "%(chapters)j" "<링크>"
+yt-dlp --js-runtimes node --skip-download --print "%(description)s" --print "%(chapters)j" "<url>"
 ```
 
-한 사람의 견해에 다른 출연자의 말을 섞지 않는다. 화자를 추정했으면 추정이라고 적는다. 몰아보기는 단편 영상과 내용이 겹치면 한 번만 정리한다.
+Do not mix other participants' words into one person's views. If you inferred the speaker, say it is an inference. When a compilation overlaps with a standalone video, cover that content only once.
 
-## 3. 결과물
+## 3. Deliverables
 
-- 통합 정리 문서를 `~/yt-summary/`에 Markdown(한국어)으로 저장한다.
-- 사용자가 특히 보고 싶은 주제가 있으면 별도 문서로 만들고, 핵심은 답변에도 적는다. 관심 주제를 말하지 않았으면 묻지 말고 통합 정리만 한다.
-- 근거에는 시각 링크를 단다: `https://www.youtube.com/watch?v=<ID>&t=<초>s`.
-- 영상 내용과 내 의견을 구분한다. 확인하지 않은 수치·주장은 확인하지 않았다고 적는다.
+- Save the consolidated document in `~/yt-summary/` as Markdown. Write it, and your reply, in Korean.
+- If there is a topic the user especially wants, write a separate document for it and include the key points in your reply. If they named no topic, do not ask; just write the consolidated document.
+- Link the evidence with timestamps: `https://www.youtube.com/watch?v=<ID>&t=<seconds>s`.
+- Keep the video's content separate from your own opinion. Mark figures and claims you have not verified as unverified.

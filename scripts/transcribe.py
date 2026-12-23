@@ -13,9 +13,9 @@ from pathlib import Path
 
 os.environ.setdefault("HF_HUB_DISABLE_SYMLINKS_WARNING", "1")
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
-# Use the second card (RTX 5060 8GB); set CUDA_VISIBLE_DEVICES to override.
+# Default to the first GPU; set CUDA_VISIBLE_DEVICES to pick another.
 os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
-os.environ.setdefault("CUDA_VISIBLE_DEVICES", "1")
+os.environ.setdefault("CUDA_VISIBLE_DEVICES", "0")
 
 # ctranslate2 needs the cuBLAS/cuDNN DLLs from the nvidia-* wheels on PATH.
 for _dll_dir in (Path(sys.prefix) / "Lib" / "site-packages" / "nvidia").glob("*/bin"):

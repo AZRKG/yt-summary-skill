@@ -1,10 +1,11 @@
-"""YouTube -> transcript -> local summary (RTX 5060 only, no cloud API).
+"""YouTube -> transcript -> local summary (one local NVIDIA GPU, no cloud API).
 
 Usage:
   yt-summary <url> [<url> ...] [--auto] [--whisper] [--out DIR]
 
 Manual subtitles first, otherwise Whisper large-v3. --auto uses YouTube's auto
 captions instead of Whisper: faster, but it garbles names and drops passages. Summaries come from Qwen3.5-9B served by llama.cpp.
+Runs on GPU 0 unless CUDA_VISIBLE_DEVICES says otherwise.
 """
 import argparse
 import json
@@ -174,7 +175,9 @@ class Llama:
         self.log_path = log_path
 
     def __enter__(self):
-        env = dict(os.environ, CUDA_DEVICE_ORDER="PCI_BUS_ID", CUDA_VISIBLE_DEVICES="1")
+        env = dict(os.environ)
+        env.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
+        env.setdefault("CUDA_VISIBLE_DEVICES", "0")
         self.logf = open(self.log_path, "w", encoding="utf-8")
         self.proc = subprocess.Popen(
             [str(LLAMA), "-m", str(MODEL), "-ngl", "99", "-c", str(CTX), "-np", "1", "-fa", "on",
@@ -261,7 +264,7 @@ def main():
         ap.error("링크가 없습니다")
 
     t0 = time.time()
-    # All transcripts first, then the LLM: the 8GB card never holds both models.
+    # All transcripts first, then the LLM: one 8GB card never has to hold both models.
     videos = [fetch(clean_url(u), out_root, args.whisper, args.auto) for u in args.urls]
     t1 = time.time()
     with Llama(out_root / "llama-server.log") as llm:
