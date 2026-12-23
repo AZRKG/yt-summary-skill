@@ -1,10 +1,14 @@
-"""YouTube -> transcript -> local summary (one local NVIDIA GPU, no cloud API).
+"""YouTube -> transcript (local), with an optional local summary.
 
 Usage:
-  yt-summary <url> [<url> ...] [--auto] [--whisper] [--out DIR]
+  yt-summary <url> [<url> ...] [--auto] [--whisper] [--out DIR] [--summary-model VALUE]
+
+--summary-model: caller (default) stops after the transcript, so whoever ran the
+command writes the summary; local uses the built-in Qwen3.5-9B; a .gguf path uses
+that model. No cloud API is called from this script.
 
 Manual subtitles first, otherwise Whisper large-v3. --auto uses YouTube's auto
-captions instead of Whisper: faster, but it garbles names and drops passages. Summaries come from Qwen3.5-9B served by llama.cpp.
+captions instead of Whisper: faster, but it garbles names and drops passages.
 Runs on GPU 0 unless CUDA_VISIBLE_DEVICES says otherwise.
 """
 import argparse
@@ -160,15 +164,23 @@ def fetch(url, out_root, force_whisper, use_auto):
     if not segs:
         raise RuntimeError("스크립트가 비어 있습니다 (말소리가 없는 영상일 수 있음)")
     lines = paragraphs(segs)
-    (work / "transcript.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    length = clock(info.get("duration") or 0)
+    head = [f"# {info.get('title', info['id'])}", f"- 채널: {info.get('channel', '?')}",
+            f"- 길이: {length}", f"- 스크립트: {source}", f"- 링크: {url}"]
+    chapters = info.get("chapters") or []
+    if chapters:
+        head += ["", "## 챕터", *(f"- [{clock(c['start_time'])}] {c['title']}" for c in chapters)]
+    (work / "transcript.txt").write_text("\n".join([*head, "", "## 스크립트", *lines]) + "\n",
+                                         encoding="utf-8")
     log(f"[script] {info['title']} | {source} | {len(lines)}줄")
     return {"url": url, "work": work, "title": info.get("title", info["id"]),
-            "channel": info.get("channel", "?"), "length": clock(info.get("duration") or 0),
+            "channel": info.get("channel", "?"), "length": length,
             "source": source, "lines": lines}
 
 
 class Llama:
-    def __init__(self, log_path):
+    def __init__(self, model, log_path):
+        self.model = model
         with socket.socket() as s:
             s.bind(("127.0.0.1", 0))
             self.port = s.getsockname()[1]
@@ -180,7 +192,7 @@ class Llama:
         env.setdefault("CUDA_VISIBLE_DEVICES", "0")
         self.logf = open(self.log_path, "w", encoding="utf-8")
         self.proc = subprocess.Popen(
-            [str(LLAMA), "-m", str(MODEL), "-ngl", "99", "-c", str(CTX), "-np", "1", "-fa", "on",
+            [str(LLAMA), "-m", str(self.model), "-c", str(CTX), "-np", "1", "-fa", "on",
              "-ctk", "q8_0", "-ctv", "q8_0", "--jinja", "--host", "127.0.0.1", "--port", str(self.port)],
             stdout=self.logf, stderr=subprocess.STDOUT, env=env)
         deadline = time.time() + 180
@@ -256,24 +268,39 @@ def main():
     ap.add_argument("--whisper", action="store_true", help="자막을 무시하고 Whisper로 전사")
     ap.add_argument("--auto", action="store_true", help="수동 자막이 없으면 유튜브 자동 자막 사용 (빠름, 부정확)")
     ap.add_argument("--out", default=str(HOME / "yt-summary"))
+    ap.add_argument("--summary-model", default="caller",
+                    help="caller(기본: 전사만, 요약은 호출한 모델), local(Qwen3.5-9B), 또는 .gguf 경로")
     args = ap.parse_args()
     out_root = Path(args.out)
     if not args.urls:
         args.urls = input("유튜브 링크를 붙여 넣고 Enter (여러 개는 공백으로 구분): ").split()
     if not args.urls:
         ap.error("링크가 없습니다")
+    model = None
+    if args.summary_model != "caller":
+        model = MODEL if args.summary_model == "local" else Path(args.summary_model).expanduser()
+        if model.suffix.lower() != ".gguf" or not model.is_file():
+            ap.error(f"모델 파일(.gguf)이 없습니다: {model}")
+        if not LLAMA.is_file():
+            ap.error(f"llama-server가 없습니다: {LLAMA}")
 
     t0 = time.time()
     # All transcripts first, then the LLM: one 8GB card never has to hold both models.
     videos = [fetch(clean_url(u), out_root, args.whisper, args.auto) for u in args.urls]
     t1 = time.time()
-    with Llama(out_root / "llama-server.log") as llm:
+    if model is None:
+        for v in videos:
+            print(v["work"] / "transcript.txt")
+        log(f"[time] 스크립트 {t1 - t0:.0f}s (요약은 호출한 모델이 작성)")
+        return
+    with Llama(model, out_root / "llama-server.log") as llm:
         results = []
         for v in videos:
             body = summarize(llm, v)
             path = v["work"] / "summary.md"
             path.write_text(f"# {v['title']}\n\n- 채널: {v['channel']}\n- 길이: {v['length']}\n"
-                            f"- 스크립트: {v['source']}\n- 링크: {v['url']}\n\n{body}\n", encoding="utf-8")
+                            f"- 스크립트: {v['source']}\n- 요약 모델: {model.name}\n- 링크: {v['url']}\n\n{body}\n",
+                            encoding="utf-8")
             results.append((v, body))
             print(path)
         if len(results) > 1:
