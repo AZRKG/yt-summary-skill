@@ -1,24 +1,33 @@
 """YouTube -> transcript (local), with an optional local summary.
 
 Usage:
-  yt-summary <url> [<url> ...] [--auto] [--whisper] [--out DIR] [--summary-model VALUE]
+  yt-summary <url> [<url> ...] [--auto] [--whisper] [--out DIR]
+             [--summary-model VALUE] [--summary-url URL] [--gpu N]
 
 --summary-model: caller (default) stops after the transcript, so whoever ran the
-command writes the summary; local uses the built-in Qwen3.5-9B; a .gguf path uses
-that model. No cloud API is called from this script.
+command writes the summary; local uses a model server you already have running
+(Ollama, LM Studio, llama.cpp, ...); a model ID picks that model on it.
+--summary-url (or YT_SUMMARY_URL) sets the server address; without it the usual
+local ports are checked. This script never starts a model server, and the
+transcript leaves this PC only if you point it at a remote address.
 
 Manual subtitles first, otherwise Whisper large-v3. --auto uses YouTube's auto
 captions instead of Whisper: faster, but it garbles names and drops passages.
-Runs on GPU 0 unless CUDA_VISIBLE_DEVICES says otherwise.
+If Whisper is needed and the PC has several GPUs, it asks which one (or take
+--gpu N); with one GPU, or CUDA_VISIBLE_DEVICES set, it does not ask.
+Output is Korean on a Korean system and English otherwise; set YT_SUMMARY_LANG to
+ko or en to override.
 """
 import argparse
+import functools
+import http.client
 import json
 import os
 import re
-import socket
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -26,35 +35,160 @@ from pathlib import Path
 HOME = Path.home()
 YTDLP = HOME / ".local/bin/yt-dlp.exe"
 TRANSCRIBE = HOME / "tools/whisper/transcribe.py"
-LLAMA = HOME / "AppData/Local/llama.cpp/llama-server.exe"
-MODEL = HOME / ".lmstudio/models/lmstudio-community/Qwen3.5-9B-GGUF/Qwen3.5-9B-Q4_K_M.gguf"
+# Appended, so a transcribe.py next to this file (the repository layout) wins.
+sys.path.append(str(TRANSCRIBE.parent))
+from transcribe import system_language  # noqa: E402
 
-CTX = 16384
-MAX_INPUT = 11000  # transcript tokens per request; the rest of CTX is prompt + answer
+# Default ports: Ollama, LM Studio, llama.cpp/Strata/LocalAI, newer llama.cpp,
+# KoboldCpp, Jan, vLLM.
+PORTS = (11434, 1234, 8080, 9931, 5001, 1337, 8000)
+CTX = 16384         # largest context used, even if the server offers more
+UNKNOWN_CTX = 8192  # assumed when the server does not report its context
+MIN_CTX = 4096
 MAX_OUTPUT = 3000
+OVERHEAD = 1500     # system prompt and instructions
 
-SYSTEM = (
-    "당신은 영상 스크립트 분석가다. 스크립트에 있는 내용만 근거로 한국어로 답한다. "
-    "없는 사실, 숫자, 이름을 지어내지 않는다. 음성 인식 오류로 보여 확실하지 않은 "
-    "고유명사는 (?)를 붙인다. 이름과 용어는 스크립트에 적힌 그대로 쓴다. 영문 표기를 붙이거나 "
-    "네가 아는 지식으로 고치거나 반박하지 않는다."
-)
+LANG = system_language()
 
-SUMMARY_PROMPT = """아래는 영상 '{title}' (채널: {channel}, 길이 {length})의 스크립트다.
+STRINGS = {
+    'ko': {
+        'system': '당신은 영상 스크립트 분석가다. 스크립트에 있는 내용만 근거로 한국어로 답한다. 없는 사실, 숫자, 이름을 지어내지 않는다. 음성 인식 오류로 보여 확실하지 않은 고유명사는 (?)를 붙인다. 이름과 용어는 스크립트에 적힌 그대로 쓴다. 영문 표기를 붙이거나 네가 아는 지식으로 고치거나 반박하지 않는다.',
+        'summary_prompt': """아래는 영상 '{title}' (채널: {channel}, 길이 {length})의 스크립트다.
 다음 형식의 마크다운으로 정리하라.
 
 ## 한 줄 요약
 ## 핵심 내용
-(5~8개 항목, 각 항목 끝에 근거 위치 [mm:ss])
+(5~8개 항목, 각 항목 끝에 근거 위치의 타임스탬프)
 ## 흐름
-(구간별 [mm:ss] 시작 시각과 내용)
+(영상 처음부터 끝까지를 최대 10개 구간으로 묶어, 구간마다 시작 타임스탬프와 한 문장)
 ## 수치·고유명사
-(영상의 주장과 관련된 것만)
+(영상의 주장과 관련된 것만 최대 15개)
 ## 확인이 필요한 주장
-(화자가 근거로 든 주장 중 따로 검증하면 좋은 것. 정답이나 대안은 쓰지 않는다)
+(화자가 근거로 든 주장 중 따로 검증하면 좋은 것 최대 8개. 정답이나 대안은 쓰지 않는다)
+
+타임스탬프([12:34] 또는 [1:02:03])는 아래에 적힌 것을 그대로 옮긴다. 지어내거나 바꾸지 않는다.
 
 스크립트:
-{text}"""
+{text}""",
+        'chunk_prompt': '다음 스크립트 구간의 핵심 내용, 수치, 고유명사를 최대 20개 항목으로, 구간 처음부터 마지막 줄까지 고르게 간추려라. 모든 항목은 근거가 된 줄 맨 앞의 타임스탬프([12:34] 또는 [1:02:03])를 그대로 옮겨 적으며 시작한다.\n\n',
+        'combined_prompt': '아래 영상별 요약을 비교해 공통 주제, 서로 다른 주장, 종합 결론을 한국어 마크다운으로 정리하라.\n\n',
+        'video_heading': '### 영상: ',
+        'truncated': '> 주의: 출력 길이 한도에 걸려 뒷부분이 잘렸습니다.',
+        'cut_notes': '> 주의: 일부 구간의 중간 요약이 잘려, 빠진 내용이 있을 수 있습니다.',
+        'channel': '채널',
+        'length': '길이',
+        'source': '스크립트',
+        'summary_model': '요약 모델',
+        'link': '링크',
+        'out_lang': '출력 언어',
+        'lang_name': '한국어',
+        'chapters': '챕터',
+        'transcript': '스크립트',
+        'manual_subs': '수동 자막 ({lang})',
+        'auto_subs': '자동 자막 ({lang})',
+        'ytdlp_failed': 'yt-dlp 실패: ',
+        'using_whisper': '[stt] Whisper로 전사합니다',
+        'empty_script': '스크립트가 비어 있습니다 (말소리가 없는 영상일 수 있음)',
+        'script_log': '[script] {title} | {source} | {count}줄',
+        'empty_answer': '모델이 빈 답을 돌려줬습니다',
+        'chunking': '[llm] 길어서 {count}개로 나눠 요약합니다',
+        'help_urls': '비우면 실행 후 붙여 넣기 (&가 든 링크는 이 방식으로)',
+        'help_whisper': '자막을 무시하고 Whisper로 전사',
+        'help_auto': '수동 자막이 없으면 유튜브 자동 자막 사용 (빠름, 부정확)',
+        'help_out': '결과를 저장할 폴더',
+        'input_urls': '유튜브 링크를 붙여 넣고 Enter (여러 개는 공백으로 구분): ',
+        'no_urls': '링크가 없습니다',
+        'time_caller': '[time] 스크립트 {stt:.0f}s (요약은 호출한 모델이 작성)',
+        'combined_skipped': '[llm] 종합 입력이 너무 길어 종합 요약을 건너뜁니다',
+        'time_local': '[time] 스크립트 {stt:.0f}s, 요약 {llm:.0f}s',
+        'no_server': '켜져 있는 로컬 모델 서버를 찾지 못했습니다 (확인한 주소: {urls}). Ollama, LM Studio, llama-server 등을 먼저 켜거나 --summary-url로 주소를 지정하세요.',
+        'no_match': "'{model}' 모델이 없습니다. 사용할 수 있는 모델: {models}",
+        'ambiguous': '로컬 모델이 여러 개입니다. 하나를 골라 아래 명령으로 다시 실행하세요.',
+        'choose_prompt': '번호를 입력하세요: ',
+        'bad_choice': '잘못된 번호입니다',
+        'using_server': '[llm] {url} 의 {model} 사용 (컨텍스트 {ctx})',
+        'unknown_ctx': '[llm] 서버가 컨텍스트 길이를 알려 주지 않아 {ctx}로 가정합니다',
+        'small_ctx': '컨텍스트 길이 {ctx}로는 요약할 수 없습니다. 서버의 컨텍스트 길이를 늘리세요.',
+        'remote': '[llm] 주의: 스크립트가 이 PC 밖의 서버로 전송됩니다: {url}',
+        'http_failed': '모델 서버 요청 실패: {error}',
+        'help_model': 'caller(기본: 전사만, 요약은 호출한 모델), local(켜져 있는 로컬 모델 서버), 또는 그 서버의 모델 ID',
+        'help_gpu': 'Whisper에 쓸 GPU 번호 (nvidia-smi 기준). GPU가 하나면 필요 없음',
+        'video_failed': '[오류] {video}: {error}',
+        'ambiguous_gpu': '사용할 GPU를 골라 아래 명령으로 다시 실행하세요.',
+        'help_url': '모델 서버 주소 (예: http://127.0.0.1:11434). 지정하면 local로 동작',
+    },
+    'en': {
+        'system': 'You analyze video transcripts. Answer in English, using only what the transcript says. Do not invent facts, figures or names. Mark names that look like speech recognition errors with (?). Keep names and terms as the transcript has them, romanized if needed. Do not correct or rebut the video from your own knowledge.',
+        'summary_prompt': """Below is the transcript of the video '{title}' (channel: {channel}, length {length}).
+Summarize it in English as Markdown in this format.
+
+## One-line summary
+## Key points
+(5-8 bullet items; every bullet must end with the timestamp of its position in the video)
+## Flow
+(the whole video from start to end in at most 10 sections: each section's start timestamp and one sentence)
+## Figures and names
+(at most 15, only those relevant to the video's claims)
+## Claims to verify
+(at most 8 claims the speaker relies on that are worth checking; no answers or alternatives)
+
+Copy timestamps ([12:34] or [1:02:03]) exactly as they are written below. Never invent or convert them.
+
+Transcript:
+{text}""",
+        'chunk_prompt': 'List the key points, figures and names in this part of the transcript, in English, as at most 20 bullets spread evenly from its first line to its last. Start every bullet with the timestamp of the line it comes from, copied exactly ([12:34] or [1:02:03]).\n\n',
+        'combined_prompt': 'Compare the video summaries below and write the shared themes, differing claims and overall conclusion as Markdown in English.\n\n',
+        'video_heading': '### Video: ',
+        'truncated': '> Note: the output length limit was reached, so the end is cut off.',
+        'cut_notes': '> Note: some intermediate notes were cut off, so parts of the video may be missing.',
+        'channel': 'Channel',
+        'length': 'Length',
+        'source': 'Transcript source',
+        'summary_model': 'Summary model',
+        'link': 'Link',
+        'out_lang': 'Output language',
+        'lang_name': 'English',
+        'chapters': 'Chapters',
+        'transcript': 'Transcript',
+        'manual_subs': 'manual subtitles ({lang})',
+        'auto_subs': 'auto captions ({lang})',
+        'ytdlp_failed': 'yt-dlp failed: ',
+        'using_whisper': '[stt] Transcribing with Whisper',
+        'empty_script': 'The transcript is empty (the video may have no speech)',
+        'script_log': '[script] {title} | {source} | {count} lines',
+        'empty_answer': 'The model returned an empty answer',
+        'chunking': '[llm] Long transcript: summarizing in {count} parts',
+        'help_urls': 'leave empty to paste after starting (for links containing &)',
+        'help_whisper': 'ignore subtitles and transcribe with Whisper',
+        'help_auto': 'use YouTube auto captions if there are no manual subtitles (faster, less accurate)',
+        'help_out': 'output folder',
+        'input_urls': 'Paste YouTube links and press Enter (separate several with spaces): ',
+        'no_urls': 'no links given',
+        'time_caller': '[time] transcript {stt:.0f}s (the calling model writes the summary)',
+        'combined_skipped': '[llm] Combined input is too long; skipping the combined summary',
+        'time_local': '[time] transcript {stt:.0f}s, summary {llm:.0f}s',
+        'no_server': 'No running local model server found (checked: {urls}). Start Ollama, LM Studio, llama-server or similar first, or pass --summary-url.',
+        'no_match': "no model '{model}'. Available models: {models}",
+        'ambiguous': 'Several local models are available. Pick one and rerun with one of these commands.',
+        'choose_prompt': 'Enter a number: ',
+        'bad_choice': 'invalid number',
+        'using_server': '[llm] Using {model} at {url} (context {ctx})',
+        'unknown_ctx': '[llm] The server does not report its context length; assuming {ctx}',
+        'small_ctx': 'A context of {ctx} is too small to summarize. Raise the context length on the server.',
+        'remote': '[llm] Note: the transcript is sent to a server outside this PC: {url}',
+        'http_failed': 'model server request failed: {error}',
+        'help_model': 'caller (default: transcript only, the calling model summarizes), local (a running local model server), or a model ID on that server',
+        'help_gpu': 'GPU for Whisper, numbered as in nvidia-smi; not needed with one GPU',
+        'video_failed': '[error] {video}: {error}',
+        'ambiguous_gpu': 'Choose a GPU and run again with one of these commands.',
+        'help_url': 'model server address (e.g. http://127.0.0.1:11434); implies local',
+    },
+}
+
+
+def tr(key, **values):
+    text = STRINGS[LANG][key]
+    return text.format(**values) if values else text
 
 
 def log(msg):
@@ -70,6 +204,13 @@ def clean_url(url):
     return url
 
 
+def short_url(url):
+    """A YouTube link without "&": shells other than PowerShell run the .cmd, which cuts there."""
+    url = clean_url(url)
+    m = re.search(r"(?:youtu\.be/|[?&]v=|/shorts/|/live/)([\w-]{11})", url)
+    return f"https://youtu.be/{m[1]}" if m else url
+
+
 def clock(sec):
     sec = int(sec)
     h, m, s = sec // 3600, sec // 60 % 60, sec % 60
@@ -80,7 +221,7 @@ def ytdlp(*args):
     cmd = [str(YTDLP), "--js-runtimes", "node", "--no-playlist", "--encoding", "utf-8", *args]
     r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if r.returncode:
-        raise RuntimeError("yt-dlp 실패: " + r.stderr.strip()[-600:])
+        raise RuntimeError(tr("ytdlp_failed") + r.stderr.strip()[-600:])
     return r.stdout
 
 
@@ -89,7 +230,7 @@ def pick_subtitle(info, use_auto):
     manual = info.get("subtitles") or {}
     auto = info.get("automatic_captions") or {}
     orig = (info.get("language") or "").split("-")[0]
-    for want in [orig, "ko", "en"]:
+    for want in [orig, LANG, "en", "ko"]:
         for lang in manual:
             if want and lang.split("-")[0] == want:
                 return lang, False
@@ -119,12 +260,30 @@ def from_subtitle(url, lang, is_auto, work):
     return segs
 
 
-def from_whisper(url, work, lang):
+def choose_gpu(wanted, rerun):
+    """Let transcribe.py pick the GPU before any audio is downloaded."""
+    cmd = [sys.executable, str(TRANSCRIBE), "--check-gpu"]
+    if wanted is not None:
+        cmd += ["--gpu", wanted]
+    r = subprocess.run(cmd, stdout=subprocess.PIPE, text=True)
+    if r.returncode == 3:  # several GPUs and nobody to ask
+        log(tr("ambiguous_gpu"))
+        for index in r.stdout.split():
+            log(f"  yt-summary {rerun} --gpu {index}")
+        sys.exit(2)
+    if r.returncode:
+        sys.exit(r.returncode)
+    return r.stdout.strip() or None
+
+
+def from_whisper(url, work, lang, gpu):
     ytdlp("-f", "bestaudio/best", "-o", str(work / "audio.%(ext)s"), url)
     audio = next(p for p in work.glob("audio.*") if p.suffix not in (".part", ".txt", ".srt", ".tsv"))
     cmd = [sys.executable, str(TRANSCRIBE), str(audio), "--out", str(work)]
     if lang:
         cmd += ["--lang", lang]
+    if gpu is not None:
+        cmd += ["--gpu", gpu]
     subprocess.run(cmd, check=True)
     rows = (work / "audio.tsv").read_text(encoding="utf-8").splitlines()[1:]
     return [(float(r.split("\t")[0]), r.split("\t", 2)[2]) for r in rows if r.strip()]
@@ -145,7 +304,7 @@ def paragraphs(segs, span=30):
     return out
 
 
-def fetch(url, out_root, force_whisper, use_auto):
+def fetch(url, out_root, force_whisper, use_auto, pick_gpu):
     info = json.loads(ytdlp("-J", "--skip-download", url))
     work = out_root / info["id"]
     work.mkdir(parents=True, exist_ok=True)
@@ -156,89 +315,220 @@ def fetch(url, out_root, force_whisper, use_auto):
     if pick:
         lang, is_auto = pick
         segs = from_subtitle(url, lang, is_auto, work)
-        source = f"{'자동' if is_auto else '수동'} 자막 ({lang})"
+        source = tr("auto_subs" if is_auto else "manual_subs", lang=lang)
     if not segs:
-        log("[stt] Whisper로 전사합니다")
-        segs = from_whisper(url, work, (info.get("language") or "").split("-")[0])
+        gpu = pick_gpu()
+        log(tr("using_whisper"))
+        segs = from_whisper(url, work, (info.get("language") or "").split("-")[0], gpu)
         source = "Whisper large-v3"
     if not segs:
-        raise RuntimeError("스크립트가 비어 있습니다 (말소리가 없는 영상일 수 있음)")
+        raise RuntimeError(tr("empty_script"))
     lines = paragraphs(segs)
     length = clock(info.get("duration") or 0)
-    head = [f"# {info.get('title', info['id'])}", f"- 채널: {info.get('channel', '?')}",
-            f"- 길이: {length}", f"- 스크립트: {source}", f"- 링크: {url}"]
+    head = [f"# {info.get('title', info['id'])}", f"- {tr('channel')}: {info.get('channel', '?')}",
+            f"- {tr('length')}: {length}", f"- {tr('source')}: {source}", f"- {tr('link')}: {url}",
+            f"- {tr('out_lang')}: {tr('lang_name')}"]
     chapters = info.get("chapters") or []
     if chapters:
-        head += ["", "## 챕터", *(f"- [{clock(c['start_time'])}] {c['title']}" for c in chapters)]
-    (work / "transcript.txt").write_text("\n".join([*head, "", "## 스크립트", *lines]) + "\n",
+        head += ["", f"## {tr('chapters')}", *(f"- [{clock(c['start_time'])}] {c['title']}" for c in chapters)]
+    (work / "transcript.txt").write_text("\n".join([*head, "", f"## {tr('transcript')}", *lines]) + "\n",
                                          encoding="utf-8")
-    log(f"[script] {info['title']} | {source} | {len(lines)}줄")
+    log(tr("script_log", title=info["title"], source=source, count=len(lines)))
     return {"url": url, "work": work, "title": info.get("title", info["id"]),
             "channel": info.get("channel", "?"), "length": length,
             "source": source, "lines": lines}
 
 
-class Llama:
-    def __init__(self, model, log_path):
-        self.model = model
-        with socket.socket() as s:
-            s.bind(("127.0.0.1", 0))
-            self.port = s.getsockname()[1]
-        self.log_path = log_path
+def request(url, body=None, timeout=900):
+    """GET or POST JSON. Proxies are bypassed: the server is normally on this PC."""
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"})
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(req, timeout=timeout) as r:
+        return json.loads(r.read().decode("utf-8"))
 
-    def __enter__(self):
-        env = dict(os.environ)
-        env.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")
-        env.setdefault("CUDA_VISIBLE_DEVICES", "0")
-        self.logf = open(self.log_path, "w", encoding="utf-8")
-        self.proc = subprocess.Popen(
-            [str(LLAMA), "-m", str(self.model), "-c", str(CTX), "-np", "1", "-fa", "on",
-             "-ctk", "q8_0", "-ctv", "q8_0", "--jinja", "--host", "127.0.0.1", "--port", str(self.port)],
-            stdout=self.logf, stderr=subprocess.STDOUT, env=env)
-        deadline = time.time() + 180
-        while time.time() < deadline and self.proc.poll() is None:
-            try:
-                self.get("/health")
-                return self
-            except OSError:
-                time.sleep(1)
-        self.__exit__()
-        raise RuntimeError(f"llama-server가 뜨지 않았습니다. 로그: {self.log_path}")
 
-    def __exit__(self, *exc):
-        self.proc.terminate()
-        self.proc.wait(timeout=30)
-        self.logf.close()
+def probe(url):
+    """GET a JSON object, or None if nothing sensible answers."""
+    try:
+        r = request(url, timeout=2)
+    except (OSError, ValueError, http.client.HTTPException):
+        return None
+    return r if isinstance(r, dict) else None
 
-    def get(self, path, body=None):
-        data = json.dumps(body).encode("utf-8") if body is not None else None
-        req = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", data=data,
-                                     headers={"Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=900) as r:
-            return json.loads(r.read().decode("utf-8"))
+
+def probe_has(url, key):
+    return key in (probe(url) or {})
+
+
+def base_url(url):
+    url = url.strip().rstrip("/")
+    if "://" not in url:
+        url = "http://" + url
+    return url.removesuffix("/v1")
+
+
+def list_models(base):
+    """Return [(base, kind, model_id)] for one address. Only lists; loads nothing."""
+    # llama.cpp and KoboldCpp imitate parts of Ollama's API, so rule them out first.
+    ollama = (isinstance((probe(base + "/api/version") or {}).get("version"), str)
+              and not probe_has(base + "/api/extra/version", "version")
+              and not probe_has(base + "/props", "default_generation_settings"))
+    if ollama:
+        tags = (probe(base + "/api/tags") or {}).get("models")
+        # Ollama also lists cloud models, which would send the transcript off this PC.
+        kind, ids = "ollama", [m.get("name") for m in tags or [] if isinstance(m, dict)
+                               and not (m.get("remote_host") or m.get("remote_model")
+                                        or str(m.get("name")).endswith(("-cloud", ":cloud")))]
+    else:
+        data = (probe(base + "/v1/models") or {}).get("data")
+        kind, ids = "openai", [m.get("id") for m in data if isinstance(m, dict)] if isinstance(data, list) else []
+    skip = ("embed", "rerank", "whisper", "bge-", "minilm")
+    # The name ends up in a command the user pastes: allow no shell syntax.
+    return [(base, kind, i) for i in ids if isinstance(i, str) and not any(w in i.lower() for w in skip)
+            and re.fullmatch(r"[\w.:/\\@+ ()\[\],=~-]+", short_name(i))]
+
+
+def short_name(model):
+    """llama.cpp reports a file path as the model ID; show only the file name."""
+    return re.split(r"[\\/]", model)[-1] if model.lower().endswith(".gguf") else model
+
+
+def context_size(base, kind, model):
+    """Context length in tokens, or None if the server does not say."""
+    try:
+        if kind == "ollama":
+            # Ollama takes the context per request, so ask for CTX up to the model's limit.
+            info = request(base + "/api/show", {"model": model}, timeout=30).get("model_info") or {}
+            limit = next((v for k, v in info.items() if k.endswith(".context_length")), CTX)
+            return min(CTX, int(limit))
+        props = probe(base + "/props")  # llama.cpp
+        if props and "default_generation_settings" in props:
+            return int(props["default_generation_settings"]["n_ctx"]) or None  # 0: not known
+        for m in (probe(base + "/api/v1/models") or {}).get("models", []):  # LM Studio
+            if model in (m.get("key"), m.get("id")):
+                loaded = m.get("loaded_instances") or []
+                # Not loaded yet: the load-time context is unknown, not the model's maximum.
+                return int(loaded[0]["config"]["context_length"]) if loaded else None
+        for m in (probe(base + "/v1/models") or {}).get("data", []):  # vLLM
+            if m.get("id") == model and m.get("max_model_len"):
+                return int(m["max_model_len"])
+        kobold = probe(base + "/api/extra/true_max_context_length")  # KoboldCpp
+        if kobold:
+            return int(kobold["value"])
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    return None
+
+
+class Server:
+    def __init__(self, base, kind, model):
+        self.base, self.kind, self.model = base, kind, model
+        ctx = context_size(base, kind, model)
+        self.guessed = ctx is None
+        if self.guessed:
+            log(tr("unknown_ctx", ctx=UNKNOWN_CTX))
+        self.set_ctx(ctx or UNKNOWN_CTX)
+
+    def set_ctx(self, ctx):
+        self.ctx = min(ctx, CTX)
+        if self.ctx < MIN_CTX:
+            raise RuntimeError(tr("small_ctx", ctx=self.ctx))
+        self.max_output = min(MAX_OUTPUT, self.ctx // 4)
+        self.max_input = self.ctx - self.max_output - OVERHEAD
+
+    def reload_ctx(self):
+        """LM Studio reports the context only once the model is loaded, so load it and ask again."""
+        if not self.guessed:
+            return
+        self.guessed = False
+        try:
+            self.ask("OK", 16)
+        except RuntimeError:
+            pass  # only the load matters here
+        ctx = context_size(self.base, self.kind, self.model)
+        if ctx:
+            self.set_ctx(ctx)
 
     def tokens(self, text):
-        return len(self.get("/tokenize", {"content": text})["tokens"])
+        """Rough upper estimate; not every server can tokenize."""
+        return len(text.encode("utf-8")) // 3 + 8
 
-    def ask(self, prompt):
-        r = self.get("/v1/chat/completions", {
-            "messages": [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}],
-            "max_tokens": MAX_OUTPUT, "temperature": 0.3,
-            "chat_template_kwargs": {"enable_thinking": False}})
-        choice = r["choices"][0]
-        text = (choice["message"].get("content") or "").strip()
+    def post(self, path, body, optional):
+        # Some servers reject the extra fields that turn thinking off: drop one, then all.
+        drops = list(dict.fromkeys([(), *((k,) for k in reversed(optional)), optional]))
+        try:
+            for drop in drops:
+                try:
+                    return request(self.base + path, {k: v for k, v in body.items() if k not in drop})
+                except urllib.error.HTTPError as e:
+                    if e.code not in (400, 422) or drop == drops[-1]:
+                        raise
+        except (OSError, ValueError) as e:
+            detail = e.read().decode("utf-8", "replace")[:300] if isinstance(e, urllib.error.HTTPError) else ""
+            raise RuntimeError(tr("http_failed", error=f"{e} {detail}".strip())) from e
+
+    def ask(self, prompt, max_output=None):
+        limit = max_output or self.max_output
+        messages = [{"role": "system", "content": tr("system")}, {"role": "user", "content": prompt}]
+        if self.kind == "ollama":
+            r = self.post("/api/chat", {
+                "model": self.model, "messages": messages, "stream": False, "think": False,
+                "options": {"num_ctx": self.ctx, "num_predict": limit, "temperature": 0.3}}, ("think",))
+            message, reason = r.get("message") or {}, r.get("done_reason")
+        else:
+            r = self.post("/v1/chat/completions", {
+                "model": self.model, "messages": messages, "max_tokens": limit, "temperature": 0.3,
+                "stream": False,
+                # LM Studio ignores chat_template_kwargs and needs reasoning_effort.
+                "chat_template_kwargs": {"enable_thinking": False}, "reasoning_effort": "none"},
+                ("chat_template_kwargs", "reasoning_effort"))
+            choice = r["choices"][0]
+            message, reason = choice.get("message") or {}, choice.get("finish_reason")
+        text = re.sub(r"(?s)<think>.*?(</think>|$)", "", message.get("content") or "").strip()
         if not text:
-            raise RuntimeError("모델이 빈 답을 돌려줬습니다")
-        if choice.get("finish_reason") == "length":
-            text += "\n\n> 주의: 출력 길이 한도에 걸려 뒷부분이 잘렸습니다."
+            raise RuntimeError(tr("empty_answer"))
+        if reason == "length":
+            text += "\n\n" + tr("truncated")
         return text
+
+
+def choose_server(url, model, rerun):
+    """Pick one (base, kind, model_id), asking the user when there are several."""
+    bases = [base_url(url)] if url else [f"http://127.0.0.1:{p}" for p in PORTS]
+    found = [c for b in bases for c in list_models(b)]
+    if not found:
+        sys.exit(tr("no_server", urls=", ".join(bases)))
+    if model:
+        matches = [c for c in found if model in (c[2], short_name(c[2]))]
+        if not matches:
+            sys.exit(tr("no_match", model=model, models=", ".join(short_name(c[2]) for c in found)))
+        found = matches
+    if len(found) == 1:
+        return found[0]
+    answer = None
+    if sys.stdin and sys.stdin.isatty():
+        for n, (base, _, name) in enumerate(found, 1):
+            log(f"  {n}. {short_name(name)}  ({base})")
+        try:
+            answer = input(tr("choose_prompt")).strip()
+        except EOFError:  # Windows reports the null device as a terminal
+            log("")
+    if answer is not None:
+        if not (answer.isdigit() and 1 <= int(answer) <= len(found)):
+            sys.exit(tr("bad_choice"))
+        return found[int(answer) - 1]
+    log(tr("ambiguous"))
+    for base, _, name in found:
+        log(f'  yt-summary {rerun} --summary-url {base} --summary-model "{short_name(name)}"')
+    sys.exit(2)
 
 
 def split(llm, lines):
     chunks, buf, used = [], [], 0
     for line in lines:
-        n = llm.tokens(line) + 1
-        if buf and used + n > MAX_INPUT:
+        n = llm.tokens(line)
+        if buf and used + n > llm.max_input:
             chunks.append("\n".join(buf))
             buf, used = [], 0
         buf.append(line)
@@ -249,71 +539,106 @@ def split(llm, lines):
 
 def summarize(llm, v):
     chunks = split(llm, v["lines"])
+    cut = False
     if len(chunks) == 1:
         text = chunks[0]
     else:
-        log(f"[llm] 길어서 {len(chunks)}개로 나눠 요약합니다")
-        text = "\n\n".join(llm.ask(
-            "다음 스크립트 구간의 핵심 내용, 수치, 고유명사를 [mm:ss]와 함께 항목으로 간추려라.\n\n" + c)
-            for c in chunks)
-    return llm.ask(SUMMARY_PROMPT.format(title=v["title"], channel=v["channel"],
-                                         length=v["length"], text=text))
+        log(tr("chunking", count=len(chunks)))
+        # The partial summaries together must still fit into the final request.
+        # Too many notes for one request are condensed again, in as many rounds as it takes.
+        each = max(256, min(llm.max_output, llm.max_input // len(chunks)))
+        while len(chunks) > 1:
+            notes = [llm.ask(tr("chunk_prompt") + c, each) for c in chunks]
+            cut = cut or any(n.endswith(tr("truncated")) for n in notes)
+            merged = split(llm, "\n\n".join(notes).split("\n"))
+            if len(merged) >= len(chunks):  # not getting shorter
+                raise RuntimeError(tr("small_ctx", ctx=llm.ctx))
+            chunks = merged
+        text = chunks[0]
+    summary = llm.ask(tr("summary_prompt", title=v["title"], channel=v["channel"],
+                         length=v["length"], text=text))
+    return summary + "\n\n" + tr("cut_notes") if cut else summary
 
 
 def main():
     sys.stdout.reconfigure(encoding="utf-8")
     sys.stderr.reconfigure(encoding="utf-8")
     ap = argparse.ArgumentParser()
-    ap.add_argument("urls", nargs="*", help="비우면 실행 후 붙여 넣기 (&가 든 링크는 이 방식으로)")
-    ap.add_argument("--whisper", action="store_true", help="자막을 무시하고 Whisper로 전사")
-    ap.add_argument("--auto", action="store_true", help="수동 자막이 없으면 유튜브 자동 자막 사용 (빠름, 부정확)")
-    ap.add_argument("--out", default=str(HOME / "yt-summary"))
-    ap.add_argument("--summary-model", default="caller",
-                    help="caller(기본: 전사만, 요약은 호출한 모델), local(Qwen3.5-9B), 또는 .gguf 경로")
+    ap.add_argument("urls", nargs="*", help=tr("help_urls"))
+    ap.add_argument("--whisper", action="store_true", help=tr("help_whisper"))
+    ap.add_argument("--auto", action="store_true", help=tr("help_auto"))
+    ap.add_argument("--out", default=str(HOME / "yt-summary"), help=tr("help_out"))
+    ap.add_argument("--summary-model", default="caller", help=tr("help_model"))
+    ap.add_argument("--summary-url", help=tr("help_url"))
+    ap.add_argument("--gpu", help=tr("help_gpu"))
     args = ap.parse_args()
     out_root = Path(args.out)
     if not args.urls:
-        args.urls = input("유튜브 링크를 붙여 넣고 Enter (여러 개는 공백으로 구분): ").split()
+        args.urls = input(tr("input_urls")).split()
     if not args.urls:
-        ap.error("링크가 없습니다")
-    model = None
-    if args.summary_model != "caller":
-        model = MODEL if args.summary_model == "local" else Path(args.summary_model).expanduser()
-        if model.suffix.lower() != ".gguf" or not model.is_file():
-            ap.error(f"모델 파일(.gguf)이 없습니다: {model}")
-        if not LLAMA.is_file():
-            ap.error(f"llama-server가 없습니다: {LLAMA}")
+        ap.error(tr("no_urls"))
+    rerun = " ".join([*(f'"{short_url(u)}"' for u in args.urls), *(["--auto"] if args.auto else []),
+                      *(["--whisper"] if args.whisper else []), f'--out "{args.out}"'])
+    llm = None
+    if args.summary_model != "caller" or args.summary_url:
+        # Settle the server before downloading anything from YouTube.
+        wanted = None if args.summary_model in ("caller", "local") else args.summary_model
+        url = args.summary_url or os.environ.get("YT_SUMMARY_URL")
+        llm = Server(*choose_server(url, wanted, rerun + (f" --gpu {args.gpu}" if args.gpu else "")))
+        if urllib.parse.urlparse(llm.base).hostname not in ("127.0.0.1", "localhost", "::1"):
+            log(tr("remote", url=llm.base))
+        log(tr("using_server", url=llm.base, model=short_name(llm.model), ctx=llm.ctx))
 
     t0 = time.time()
-    # All transcripts first, then the LLM: one 8GB card never has to hold both models.
-    videos = [fetch(clean_url(u), out_root, args.whisper, args.auto) for u in args.urls]
+    # All transcripts first, then the summaries.
+    if llm is not None:  # a rerun for the GPU must keep the server already chosen
+        rerun += f' --summary-url {llm.base} --summary-model "{short_name(llm.model)}"'
+    pick_gpu = functools.lru_cache(maxsize=None)(lambda: choose_gpu(args.gpu, rerun))  # ask once
+    videos, failed = [], 0
+    for u in args.urls:
+        try:
+            videos.append(fetch(clean_url(u), out_root, args.whisper, args.auto, pick_gpu))
+        except Exception as e:  # report it and go on with the other videos
+            log(tr("video_failed", video=u, error=e))
+            failed += 1
     t1 = time.time()
-    if model is None:
+    if llm is None:
         for v in videos:
             print(v["work"] / "transcript.txt")
-        log(f"[time] 스크립트 {t1 - t0:.0f}s (요약은 호출한 모델이 작성)")
-        return
-    with Llama(model, out_root / "llama-server.log") as llm:
-        results = []
-        for v in videos:
+        log(tr("time_caller", stt=t1 - t0))
+        sys.exit(1 if failed else 0)
+    if videos:
+        llm.reload_ctx()  # only now: loading the model earlier would take VRAM from Whisper
+    results = []
+    for v in videos:
+        try:
             body = summarize(llm, v)
-            path = v["work"] / "summary.md"
-            path.write_text(f"# {v['title']}\n\n- 채널: {v['channel']}\n- 길이: {v['length']}\n"
-                            f"- 스크립트: {v['source']}\n- 요약 모델: {model.name}\n- 링크: {v['url']}\n\n{body}\n",
-                            encoding="utf-8")
-            results.append((v, body))
-            print(path)
-        if len(results) > 1:
-            joined = "\n\n".join(f"### 영상: {v['title']}\n{b}" for v, b in results)
-            if llm.tokens(joined) > MAX_INPUT:
-                log("[llm] 종합 입력이 너무 길어 종합 요약을 건너뜁니다")
-            else:
-                path = out_root / f"combined-{time.strftime('%Y%m%d-%H%M%S')}.md"
-                path.write_text(llm.ask("아래 영상별 요약을 비교해 공통 주제, 서로 다른 주장, "
-                                        "종합 결론을 한국어 마크다운으로 정리하라.\n\n" + joined) + "\n",
-                                encoding="utf-8")
+        except Exception as e:
+            log(tr("video_failed", video=v["url"], error=e))
+            failed += 1
+            continue
+        path = v["work"] / "summary.md"
+        head = [f"# {v['title']}", "", f"- {tr('channel')}: {v['channel']}", f"- {tr('length')}: {v['length']}",
+                f"- {tr('source')}: {v['source']}", f"- {tr('summary_model')}: {short_name(llm.model)}",
+                f"- {tr('link')}: {v['url']}", f"- {tr('out_lang')}: {tr('lang_name')}"]
+        path.write_text("\n".join([*head, "", body]) + "\n", encoding="utf-8")
+        results.append((v, body))
+        print(path)
+    if len(results) > 1:
+        joined = "\n\n".join(f"{tr('video_heading')}{v['title']}\n{b}" for v, b in results)
+        if llm.tokens(joined) > llm.max_input:
+            log(tr("combined_skipped"))
+        else:
+            path = out_root / f"combined-{time.strftime('%Y%m%d-%H%M%S')}.md"
+            try:
+                path.write_text(llm.ask(tr("combined_prompt") + joined) + "\n", encoding="utf-8")
                 print(path)
-    log(f"[time] 스크립트 {t1 - t0:.0f}s, 요약 {time.time() - t1:.0f}s")
+            except Exception as e:  # the per-video summaries are already saved
+                log(tr("video_failed", video=path.name, error=e))
+                failed += 1
+    log(tr("time_local", stt=t1 - t0, llm=time.time() - t1))
+    if failed:
+        sys.exit(1)
 
 
 if __name__ == "__main__":
