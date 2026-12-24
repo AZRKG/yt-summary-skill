@@ -17,7 +17,8 @@ yt-summary "<url1>" "<url2>"
 - If one video fails, the script reports it, finishes the others and exits with code 1. Tell the user which one failed.
 - Long videos can take more than 10 minutes, so run in the background. For reference, transcribing a 108-minute video took about 6 minutes.
 - Output: `~/yt-summary/<video-id>/transcript.txt` (title, channel, length, source, link and chapters, then timestamped lines).
-- Options: `--auto` (YouTube auto captions: faster, but names come out wrong and passages go missing), `--whisper` (ignore manual subtitles), `--out <dir>`, `--summary-model`, `--summary-url` (section 3), `--gpu <n>`.
+- Options: `--auto` (YouTube auto captions: faster, but names come out wrong and passages go missing), `--whisper` (ignore manual subtitles), `--whisper-model <name>` (below), `--out <dir>`, `--summary-model`, `--summary-url` (section 3), `--gpu <n>`.
+- **Whisper model:** `large-v3-turbo` by default. Only when the user asks for the full model ("large-v3", "not turbo", "터보 말고", or just "Whisper" as opposed to turbo, e.g. "위스퍼로 해줘"), add `--whisper-model large-v3` (about 4x slower, about twice the VRAM). Manual subtitles still come first; add `--whisper` too if the user wants them ignored. An existing transcript made with another Whisper model does not satisfy such a request (see its `스크립트` / `Transcript source` line).
 - **GPU:** only when Whisper is needed and the PC has two or more GPUs, the script lists them and stops. Ask the user which one, then rerun with the printed `--gpu` command. With one GPU, do not ask.
 - Script: `~/tools/yt-summary/yt_summary.py`. If a `transcript.txt` from an earlier run exists, use it instead of transcribing again. Reuse an existing `summary.md` only if it matches the requested mode and output language: its `요약 모델` / `Summary model` line names the model (older files without that line came from Qwen3.5-9B).
 - **Output language:** the `출력 언어` / `Output language` line in `transcript.txt` follows the system language (Korean or English). Write all files in that language unless the user asks for another one; if an old transcript has no such line, use the user's language. Set `YT_SUMMARY_LANG=ko` or `en` before running to override.
@@ -58,7 +59,28 @@ yt-summary "<url>" --summary-url http://127.0.0.1:8080         # a given address
 
 The script writes `summary.md` (and `combined-*.md` for two or more videos, skipped if the input is too long). Then review it: read `summary.md`, and check `transcript.txt` when the summary is truncated or has collapsed into a timetable-like list (common with long videos), a statement seems reversed, names look odd, or you are summarizing a specific person's views. Tell the user how much you read.
 
-## 4. Speakers and quotes
+## 4. Screen captures (ask first)
+
+Before running anything, ask once, for all videos in the request:
+
+1. No captures.
+2. Capture the key scenes, and you pick them (recommended).
+3. Capture the key scenes, and a local model picks them.
+
+Skip the question if the user already said. If nobody can answer, do not capture. If you cannot read images, offer only 1 and 3.
+
+Run it after the summary exists, one video at a time, with the timestamps of the points that are likely shown on screen (at most 27). Speech and slides can be out of step, so add a second time a few seconds later for points that refer to something on screen.
+
+```powershell
+yt-summary "<url>" --capture "12:34,1:02:03"                        # you pick
+yt-summary "<url>" --capture "12:34,1:02:03" --capture-model local  # a local vision model picks
+```
+
+- Frames go to `~/yt-summary/<video-id>/captures/`. The video is downloaded once (up to 720p) and deleted afterwards.
+- **You pick:** first look only at the `sheet*.jpg` contact sheets (nine frames each). Then open just the frames that look like charts, slides, documents or demonstrations, at full size. Add the keepers to `summary.md` next to their points and delete the other frames and the sheets.
+- **Local model picks:** the script prints only the frames it kept, with a one-line description. Add them to `summary.md` without opening them, and mark the descriptions as written by the local model. `--capture-model` also takes a model ID, and `--summary-url` sets the server.
+
+## 5. Speakers and quotes
 
 For compilation or conversation videos, **first check whether there is more than one speaker.** Look at the chapters and the description.
 
@@ -68,7 +90,7 @@ yt-dlp --js-runtimes node --skip-download --print "%(description)s" "<url>"
 
 Do not mix other participants' words into one person's views. If you inferred the speaker, say it is an inference. When a compilation overlaps with a standalone video, cover that content only once. Verify quotes against the transcript.
 
-## 5. Deliverables
+## 6. Deliverables
 
 - Save the consolidated document in `~/yt-summary/` as Markdown, in the output language. Reply in the user's language.
 - If there is a topic the user especially wants, write a separate document for it and include the key points in your reply. If they named no topic, do not ask; just write the consolidated document.

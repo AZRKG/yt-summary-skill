@@ -1,6 +1,6 @@
 # yt-summary
 
-An agent skill that transcribes YouTube videos locally (Whisper large-v3). By default the model that invokes the skill writes the summary; your own running local model is optional.
+An agent skill that transcribes YouTube videos locally (Whisper large-v3-turbo). By default the model that invokes the skill writes the summary; your own running local model is optional.
 Built for Windows with a single NVIDIA GPU with 8 GB of VRAM.
 
 Output follows your system display language: **Korean** on a Korean system, **English** otherwise. This covers console messages, file labels and summaries. Set `YT_SUMMARY_LANG` to `ko` or `en` to override.
@@ -20,6 +20,16 @@ The context length is read from the server where possible (8192 is assumed other
 
 With `caller`, the whole transcript goes to the calling model, so token use grows with video length.
 
+## Whisper model
+
+Transcription uses `large-v3-turbo`. `--whisper-model large-v3` switches to the full model. In one test on a 25-minute English video, turbo took 19 s against 74 s, used about half the VRAM and matched 98.6% of the words; Korean has not been compared. The first run downloads the model.
+
+## Screen captures
+
+The agent asks whether to capture the key scenes and who should pick them. `yt-summary <url> --capture "12:34,1:02:03"` downloads the video once (up to 720p), saves a frame per time plus 3x3 contact sheets, and deletes the video. The calling model looks at the sheets first and opens only the promising frames, which costs fewer tokens than reading every frame.
+
+With `--capture-model local` (or a model ID), a running local vision model does the picking instead. Only models the server reports as reading images are used (checked through the Ollama, llama.cpp and LM Studio APIs).
+
 ## File layout
 
 | Repository file | Destination (under `%USERPROFILE%`) |
@@ -35,6 +45,7 @@ PowerShell runs the `.ps1`, which keeps links with `&` whole (the `.cmd` would c
 
 - A Python virtual environment in `tools\whisper` with `faster-whisper`, `nvidia-cublas-cu12` and `nvidia-cudnn-cu12`
 - `.local\bin\yt-dlp.exe` (`yt-dlp[default]`) and Node.js
+- For screen captures only: `ffmpeg` on PATH
 - For local summaries only: a running model server with a text model
 
 ## GPU
@@ -54,3 +65,4 @@ PowerShell runs the `.ps1`, which keeps links with `&` whole (the `.cmd` would c
 - Of the supported servers, only llama.cpp's `llama-server` and LM Studio have been tried for real (LM Studio with one short video); the others are untested.
 - The GPU question has only been tested with a faked list of two GPUs.
 - There is no speaker separation.
+- Screen captures have been tried on one video (Qwen3.5-9B on llama.cpp for the local picking). Picking from the contact sheet worked well, but the local model's full-size check is unreliable: it drops useful screens and results differ between runs. The English check prompt is untested.

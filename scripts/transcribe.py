@@ -1,7 +1,7 @@
 """faster-whisper CLI wrapper (GPU/CPU).
 
 Usage:
-  python transcribe.py <audio-or-video> [--model large-v3] [--lang ko]
+  python transcribe.py <audio-or-video> [--model large-v3-turbo] [--lang ko]
                        [--out outdir] [--device cuda] [--compute float16] [--gpu N]
 Writes <name>.txt, <name>.srt, <name>.tsv next to the input (or --out dir).
 With several GPUs it asks which one to use (exit code 3 if it cannot ask), unless
@@ -107,7 +107,7 @@ def main() -> int:
     ap.add_argument("--gpu", help="nvidia-smi의 GPU 번호" if KOREAN else "GPU index as shown by nvidia-smi")
     ap.add_argument("--check-gpu", action="store_true",
                     help="GPU만 고르고 번호를 출력" if KOREAN else "only choose the GPU and print its index")
-    ap.add_argument("--model", default="large-v3")
+    ap.add_argument("--model", default="large-v3-turbo")
     ap.add_argument("--lang", default="auto", help="음성 언어: ko, en, ... 또는 auto" if KOREAN else "speech language: ko, en, ... or auto")
     ap.add_argument("--out", default=None)
     ap.add_argument("--device", default="cuda")
