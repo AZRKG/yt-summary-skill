@@ -452,7 +452,7 @@ def context_size(base, kind, model):
         kobold = probe(base + "/api/extra/true_max_context_length")  # KoboldCpp
         if kobold:
             return int(kobold["value"])
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, http.client.HTTPException):
         pass
     return None
 
@@ -500,7 +500,7 @@ class Server:
                 except urllib.error.HTTPError as e:
                     if e.code not in (400, 422) or drop == drops[-1]:
                         raise
-        except (OSError, ValueError) as e:
+        except (OSError, ValueError, http.client.HTTPException) as e:
             detail = e.read().decode("utf-8", "replace")[:300] if isinstance(e, urllib.error.HTTPError) else ""
             raise RuntimeError(tr("http_failed", error=f"{e} {detail}".strip())) from e
 
@@ -548,7 +548,7 @@ def has_vision(base, kind, model):
         for m in (probe(base + "/api/v1/models") or {}).get("models", []):  # LM Studio
             if model in (m.get("key"), m.get("id")):
                 return bool((m.get("capabilities") or {}).get("vision"))
-    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, http.client.HTTPException):
         pass
     return False
 
@@ -711,14 +711,19 @@ def capture(url, times, out_root, llm):
         return
 
     kept = []
-    for first, sheet in sheets:
-        last = min(first + 8, len(frames))
-        answer = llm.ask(tr("pick_prompt", first=first, last=last), 200, sheet)
-        for n in sorted({int(x) for x in re.findall(r"\d+", answer.split("\n\n")[0]) if first <= int(x) <= last}):
-            t, path = frames[n - 1]
-            reply = llm.ask(tr("check_prompt"), 200, path)
-            if reply.lstrip(" *\"'").upper().startswith("YES"):
-                kept.append((t, path, " ".join(reply.lstrip(" *\"'")[3:].lstrip(" .,:-*").split())))
+    try:
+        for first, sheet in sheets:
+            last = min(first + 8, len(frames))
+            answer = llm.ask(tr("pick_prompt", first=first, last=last), 200, sheet)
+            for n in sorted({int(x) for x in re.findall(r"\d+", answer.split("\n\n")[0]) if first <= int(x) <= last}):
+                t, path = frames[n - 1]
+                reply = llm.ask(tr("check_prompt"), 200, path)
+                if reply.lstrip(" *\"'").upper().startswith("YES"):
+                    kept.append((t, path, " ".join(reply.lstrip(" *\"'")[3:].lstrip(" .,:-*").split())))
+    except BaseException:  # Ctrl+C too: do not leave frames nobody picked
+        for path in [*new, *(s for _, s in sheets)]:
+            path.unlink(missing_ok=True)
+        raise
     keep = {path for _, path, _ in kept}
     for path in [*(p for p in new if p not in keep), *(s for _, s in sheets)]:
         path.unlink(missing_ok=True)
@@ -767,7 +772,7 @@ def main():
     if not args.urls:
         ap.error(tr("no_urls"))
     rerun = " ".join([*(f'"{short_url(u)}"' for u in args.urls), *(["--auto"] if args.auto else []),
-                      *(["--whisper"] if args.whisper else []), f"--whisper-model {args.whisper_model}",
+                      *(["--whisper"] if args.whisper else []), f'--whisper-model "{args.whisper_model}"',
                       f'--out "{args.out}"'])
     llm = None
     if args.summary_model != "caller" or args.summary_url:
@@ -798,7 +803,12 @@ def main():
         log(tr("time_caller", stt=t1 - t0))
         sys.exit(1 if failed else 0)
     if videos:
-        llm.reload_ctx()  # only now: loading the model earlier would take VRAM from Whisper
+        try:
+            llm.reload_ctx()  # only now: loading the model earlier would take VRAM from Whisper
+        except RuntimeError as e:  # the transcripts are done: say where they are
+            for v in videos:
+                print(v["work"] / "transcript.txt")
+            sys.exit(str(e))
     results = []
     for v in videos:
         try:
@@ -831,5 +841,12 @@ def main():
         sys.exit(1)
 
 
+def run():
+    try:
+        main()
+    except (RuntimeError, OSError, http.client.HTTPException) as e:
+        sys.exit(str(e))
+
+
 if __name__ == "__main__":
-    main()
+    run()

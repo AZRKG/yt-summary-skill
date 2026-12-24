@@ -12,7 +12,7 @@ Output follows your system display language: **Korean** on a Korean system, **En
 | `--summary-model caller` (default) | The script stops after `transcript.txt`; the model that ran the skill writes the summary. If you run `yt-summary` by hand, you get only the transcript. |
 | `--summary-model local` | A model server you already have running |
 | `--summary-model <model ID>` | That model on the running server |
-| `--summary-url <address>` | The server at that address (implies `local`; `YT_SUMMARY_URL` sets a default address) |
+| `--summary-url <address>` | The server at that address (implies `local`). The `YT_SUMMARY_URL` environment variable sets a default address for local runs; on its own it does not turn on a local summary |
 
 The script never starts a model server. It checks the default ports on `127.0.0.1`: 11434 (Ollama), 1234 (LM Studio), 8080 and 9931 (llama.cpp), 5001 (KoboldCpp), 1337 (Jan), 8000 (vLLM). Other OpenAI-compatible servers work through `--summary-url`. If several models are available, it asks which one to use, or prints the commands to choose from. Cloud models listed by Ollama are left out. Servers that require an API key are not supported.
 
