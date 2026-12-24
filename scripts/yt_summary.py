@@ -2,7 +2,9 @@
 
 Usage:
   yt-summary <url> [<url> ...] [--auto] [--whisper] [--out DIR]
+             [--whisper-model NAME]
              [--summary-model VALUE] [--summary-url URL] [--gpu N]
+  yt-summary <url> --capture TIMES [--capture-model VALUE] [--out DIR]
 
 --summary-model: caller (default) stops after the transcript, so whoever ran the
 command writes the summary; local uses a model server you already have running
@@ -11,21 +13,28 @@ command writes the summary; local uses a model server you already have running
 local ports are checked. This script never starts a model server, and the
 transcript leaves this PC only if you point it at a remote address.
 
-Manual subtitles first, otherwise Whisper large-v3. --auto uses YouTube's auto
+Manual subtitles first, otherwise Whisper large-v3-turbo (--whisper-model
+large-v3 for the full model). --auto uses YouTube's auto
 captions instead of Whisper: faster, but it garbles names and drops passages.
 If Whisper is needed and the PC has several GPUs, it asks which one (or take
 --gpu N); with one GPU, or CUDA_VISIBLE_DEVICES set, it does not ask.
+--capture "12:34,1:02:03" is a separate run that saves the frames at those times,
+plus 3x3 contact sheets, without transcribing. With --capture-model a running
+local vision model picks the frames worth keeping.
 Output is Korean on a Korean system and English otherwise; set YT_SUMMARY_LANG to
 ko or en to override.
 """
 import argparse
+import base64
 import functools
 import http.client
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
@@ -42,11 +51,12 @@ from transcribe import system_language  # noqa: E402
 # Default ports: Ollama, LM Studio, llama.cpp/Strata/LocalAI, newer llama.cpp,
 # KoboldCpp, Jan, vLLM.
 PORTS = (11434, 1234, 8080, 9931, 5001, 1337, 8000)
-CTX = 16384         # largest context used, even if the server offers more
+CTX = 16384         # context requested from Ollama; other servers already fixed theirs
 UNKNOWN_CTX = 8192  # assumed when the server does not report its context
 MIN_CTX = 4096
 MAX_OUTPUT = 3000
 OVERHEAD = 1500     # system prompt and instructions
+MAX_SHOTS = 27      # three 3x3 contact sheets
 
 LANG = system_language()
 
@@ -94,6 +104,7 @@ STRINGS = {
         'chunking': '[llm] 길어서 {count}개로 나눠 요약합니다',
         'help_urls': '비우면 실행 후 붙여 넣기 (&가 든 링크는 이 방식으로)',
         'help_whisper': '자막을 무시하고 Whisper로 전사',
+        'help_whisper_model': 'Whisper 모델 (기본: large-v3-turbo, 전체 모델은 large-v3)',
         'help_auto': '수동 자막이 없으면 유튜브 자동 자막 사용 (빠름, 부정확)',
         'help_out': '결과를 저장할 폴더',
         'input_urls': '유튜브 링크를 붙여 넣고 Enter (여러 개는 공백으로 구분): ',
@@ -116,6 +127,18 @@ STRINGS = {
         'video_failed': '[오류] {video}: {error}',
         'ambiguous_gpu': '사용할 GPU를 골라 아래 명령으로 다시 실행하세요.',
         'help_url': '모델 서버 주소 (예: http://127.0.0.1:11434). 지정하면 local로 동작',
+        'help_capture': '이 시점들의 화면을 캡처 (예: "12:34,1:02:03"). 전사는 하지 않음',
+        'help_capture_model': '로컬 비전 모델이 캡처를 선별: local 또는 모델 ID',
+        'bad_time': '시간 형식이 잘못됐습니다: {value} (mm:ss 또는 h:mm:ss)',
+        'no_ffmpeg': '캡처에는 ffmpeg이 필요합니다. 설치 후 다시 실행하세요.',
+        'past_end': '[capture] 영상 길이를 넘는 시점은 건너뜁니다: {times}',
+        'too_many': '[capture] 시점이 많아 앞의 {count}개만 캡처합니다',
+        'no_vision': '이미지를 읽는 것으로 확인된 로컬 모델이 없습니다.',
+        'ffmpeg_failed': 'ffmpeg 실패: {error}',
+        'no_frames': '캡처할 화면이 없습니다.',
+        'nothing_kept': '[capture] 남길 만한 화면이 없다고 판단했습니다',
+        'pick_prompt': '이 이미지는 영상 캡처를 모은 3x3 격자이고, 번호는 {first}부터 {last}까지 왼쪽에서 오른쪽, 위에서 아래 순서다. 도표, 슬라이드, 자료 화면, 시연처럼 정보가 있는 칸의 번호만 쉼표로 답하라. 말하는 사람만 나오는 칸과 중복 화면은 빼라. 없으면 0만 답하라.',
+        'check_prompt': '이 영상 화면에서 가장 큰 부분을 차지하는 것은 무엇인가? 웹페이지, 앱 화면, 슬라이드, 표, 문서가 화면 대부분이면 (구석에 작게 말하는 사람이 있어도) YES, 말하는 사람이 화면 대부분이면 NO. 첫 단어는 반드시 YES 또는 NO로 쓰고, 이어서 화면에 보이는 제목이나 서비스 이름을 넣어 내용을 한 문장으로 설명하라.',
     },
     'en': {
         'system': 'You analyze video transcripts. Answer in English, using only what the transcript says. Do not invent facts, figures or names. Mark names that look like speech recognition errors with (?). Keep names and terms as the transcript has them, romanized if needed. Do not correct or rebut the video from your own knowledge.',
@@ -160,6 +183,7 @@ Transcript:
         'chunking': '[llm] Long transcript: summarizing in {count} parts',
         'help_urls': 'leave empty to paste after starting (for links containing &)',
         'help_whisper': 'ignore subtitles and transcribe with Whisper',
+        'help_whisper_model': 'Whisper model (default: large-v3-turbo; large-v3 for the full model)',
         'help_auto': 'use YouTube auto captions if there are no manual subtitles (faster, less accurate)',
         'help_out': 'output folder',
         'input_urls': 'Paste YouTube links and press Enter (separate several with spaces): ',
@@ -182,6 +206,18 @@ Transcript:
         'video_failed': '[error] {video}: {error}',
         'ambiguous_gpu': 'Choose a GPU and run again with one of these commands.',
         'help_url': 'model server address (e.g. http://127.0.0.1:11434); implies local',
+        'help_capture': 'capture the frames at these times (e.g. "12:34,1:02:03"); no transcription',
+        'help_capture_model': 'a local vision model picks the captures: local or a model ID',
+        'bad_time': 'not a time: {value} (use mm:ss or h:mm:ss)',
+        'no_ffmpeg': 'captures need ffmpeg; install it and run again',
+        'past_end': '[capture] skipping times past the end of the video: {times}',
+        'too_many': '[capture] too many times; capturing only the first {count}',
+        'no_vision': 'no local model that is confirmed to read images',
+        'ffmpeg_failed': 'ffmpeg failed: {error}',
+        'no_frames': 'there is nothing to capture',
+        'nothing_kept': '[capture] no frame looked worth keeping',
+        'pick_prompt': 'This is a 3x3 grid of video frames, numbered {first} to {last} from left to right, top to bottom. Answer with only the numbers, comma separated, of the cells that carry information: charts, slides, documents, demonstrations. Leave out cells that only show a person talking, and duplicates. Answer 0 if there are none.',
+        'check_prompt': 'What fills most of this video frame? Answer YES if a web page, app screen, slide, table or document fills most of it (even with a small speaker in a corner), NO if a person talking fills most of it. Start with exactly YES or NO, then describe the content in one sentence, naming the title or product shown.',
     },
 }
 
@@ -276,10 +312,10 @@ def choose_gpu(wanted, rerun):
     return r.stdout.strip() or None
 
 
-def from_whisper(url, work, lang, gpu):
+def from_whisper(url, work, lang, gpu, model):
     ytdlp("-f", "bestaudio/best", "-o", str(work / "audio.%(ext)s"), url)
     audio = next(p for p in work.glob("audio.*") if p.suffix not in (".part", ".txt", ".srt", ".tsv"))
-    cmd = [sys.executable, str(TRANSCRIBE), str(audio), "--out", str(work)]
+    cmd = [sys.executable, str(TRANSCRIBE), str(audio), "--out", str(work), "--model", model]
     if lang:
         cmd += ["--lang", lang]
     if gpu is not None:
@@ -304,7 +340,7 @@ def paragraphs(segs, span=30):
     return out
 
 
-def fetch(url, out_root, force_whisper, use_auto, pick_gpu):
+def fetch(url, out_root, force_whisper, use_auto, pick_gpu, whisper_model):
     info = json.loads(ytdlp("-J", "--skip-download", url))
     work = out_root / info["id"]
     work.mkdir(parents=True, exist_ok=True)
@@ -319,8 +355,8 @@ def fetch(url, out_root, force_whisper, use_auto, pick_gpu):
     if not segs:
         gpu = pick_gpu()
         log(tr("using_whisper"))
-        segs = from_whisper(url, work, (info.get("language") or "").split("-")[0], gpu)
-        source = "Whisper large-v3"
+        segs = from_whisper(url, work, (info.get("language") or "").split("-")[0], gpu, whisper_model)
+        source = f"Whisper {whisper_model}"
     if not segs:
         raise RuntimeError(tr("empty_script"))
     lines = paragraphs(segs)
@@ -431,7 +467,7 @@ class Server:
         self.set_ctx(ctx or UNKNOWN_CTX)
 
     def set_ctx(self, ctx):
-        self.ctx = min(ctx, CTX)
+        self.ctx = ctx
         if self.ctx < MIN_CTX:
             raise RuntimeError(tr("small_ctx", ctx=self.ctx))
         self.max_output = min(MAX_OUTPUT, self.ctx // 4)
@@ -468,9 +504,17 @@ class Server:
             detail = e.read().decode("utf-8", "replace")[:300] if isinstance(e, urllib.error.HTTPError) else ""
             raise RuntimeError(tr("http_failed", error=f"{e} {detail}".strip())) from e
 
-    def ask(self, prompt, max_output=None):
+    def ask(self, prompt, max_output=None, image=None):
         limit = max_output or self.max_output
         messages = [{"role": "system", "content": tr("system")}, {"role": "user", "content": prompt}]
+        if image is not None:  # a JPEG; the two APIs carry it differently
+            data = base64.b64encode(Path(image).read_bytes()).decode("ascii")
+            if self.kind == "ollama":
+                messages = [{"role": "user", "content": prompt, "images": [data]}]
+            else:
+                messages = [{"role": "user", "content": [
+                    {"type": "text", "text": prompt},
+                    {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64," + data}}]}]
         if self.kind == "ollama":
             r = self.post("/api/chat", {
                 "model": self.model, "messages": messages, "stream": False, "think": False,
@@ -493,7 +537,23 @@ class Server:
         return text
 
 
-def choose_server(url, model, rerun):
+def has_vision(base, kind, model):
+    """True only if the server says the model reads images: a text model may just invent an answer."""
+    try:
+        if kind == "ollama":
+            return "vision" in (request(base + "/api/show", {"model": model}, timeout=30).get("capabilities") or [])
+        props = probe(base + "/props")  # llama.cpp
+        if props and "modalities" in props:
+            return bool(props["modalities"].get("vision"))
+        for m in (probe(base + "/api/v1/models") or {}).get("models", []):  # LM Studio
+            if model in (m.get("key"), m.get("id")):
+                return bool((m.get("capabilities") or {}).get("vision"))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    return False
+
+
+def choose_server(url, model, rerun, flag="--summary-model", accept=None):
     """Pick one (base, kind, model_id), asking the user when there are several."""
     bases = [base_url(url)] if url else [f"http://127.0.0.1:{p}" for p in PORTS]
     found = [c for b in bases for c in list_models(b)]
@@ -504,6 +564,10 @@ def choose_server(url, model, rerun):
         if not matches:
             sys.exit(tr("no_match", model=model, models=", ".join(short_name(c[2]) for c in found)))
         found = matches
+    if accept:
+        found = [c for c in found if accept(*c)]
+        if not found:
+            sys.exit(tr("no_vision"))
     if len(found) == 1:
         return found[0]
     answer = None
@@ -520,7 +584,7 @@ def choose_server(url, model, rerun):
         return found[int(answer) - 1]
     log(tr("ambiguous"))
     for base, _, name in found:
-        log(f'  yt-summary {rerun} --summary-url {base} --summary-model "{short_name(name)}"')
+        log(f'  yt-summary {rerun} --summary-url {base} {flag} "{short_name(name)}"')
     sys.exit(2)
 
 
@@ -560,25 +624,151 @@ def summarize(llm, v):
     return summary + "\n\n" + tr("cut_notes") if cut else summary
 
 
+def parse_times(text):
+    """'12:34, [1:02:03]' -> seconds, without duplicates."""
+    times = []
+    for part in re.split(r"[,\s]+", text.strip()):
+        if not part:
+            continue
+        m = re.fullmatch(r"\[?(?:(\d+):)?(\d+):([0-5]\d)\]?", part)
+        if not m:
+            sys.exit(tr("bad_time", value=part))
+        times.append(int(m[1] or 0) * 3600 + int(m[2]) * 60 + int(m[3]))
+    return list(dict.fromkeys(times))
+
+
+def ffmpeg(*args):
+    r = subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-y", *args],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if r.returncode:
+        raise RuntimeError(tr("ffmpeg_failed", error=r.stderr.strip()[-600:]))
+
+
+def contact_sheet(frames, first, path):
+    """Put up to nine frames into one 1278x720 image, each labelled with its number."""
+    font = Path(os.environ.get("WINDIR", "C:/Windows")) / "Fonts/arial.ttf"
+    inputs, chains = [], []
+    for i, frame in enumerate(frames):
+        inputs += ["-i", str(frame)]
+        chain = (f"[{i}:v]scale=426:240:force_original_aspect_ratio=decrease,"
+                 "pad=426:240:(ow-iw)/2:(oh-ih)/2,setsar=1")
+        if font.exists():  # without it the position in the grid still tells the number
+            escaped = font.as_posix().replace(":", "\\:")
+            chain += (f",drawtext=fontfile='{escaped}':text='{first + i}':x=8:y=8:"
+                      "fontsize=30:fontcolor=white:box=1:boxcolor=black@0.7")
+        chains.append(f"{chain}[v{i}]")
+    joined = "".join(f"[v{i}]" for i in range(len(frames)))
+    graph = ";".join(chains) + f";{joined}concat=n={len(frames)}:v=1,tile=3x3[sheet]"
+    ffmpeg(*inputs, "-filter_complex", graph, "-map", "[sheet]", "-frames:v", "1", "-q:v", "3", str(path))
+
+
+def take_frames(url, times, out_root):
+    """Download the video once, save a frame per time, delete the video. Return (dir, [(sec, path)], new paths)."""
+    info = json.loads(ytdlp("-J", "--skip-download", url))
+    duration = info.get("duration")
+    if duration:
+        late = [t for t in times if t >= duration]
+        if late:
+            log(tr("past_end", times=", ".join(clock(t) for t in late)))
+            times = [t for t in times if t < duration]
+    if len(times) > MAX_SHOTS:
+        log(tr("too_many", count=MAX_SHOTS))
+        times = times[:MAX_SHOTS]
+    if not times:
+        sys.exit(tr("no_frames"))
+    folder = out_root / info["id"] / "captures"
+    folder.mkdir(parents=True, exist_ok=True)
+    frames, new = [], set()
+    with tempfile.TemporaryDirectory(dir=folder) as tmp:  # removed even if something fails
+        ytdlp("-f", "bv*[height<=720]/b[height<=720]", "-o", str(Path(tmp) / "video.%(ext)s"), url)
+        video = next(p for p in Path(tmp).glob("video.*") if p.suffix != ".part")
+        for t in sorted(times):
+            path = folder / f"{t // 3600:02d}-{t // 60 % 60:02d}-{t % 60:02d}.jpg"
+            if not path.exists():
+                new.add(path)
+            ffmpeg("-ss", str(t), "-i", str(video), "-frames:v", "1", "-q:v", "2", str(path))
+            if path.exists():
+                frames.append((t, path))
+    if not frames:
+        sys.exit(tr("no_frames"))
+    return folder, frames, new
+
+
+def capture(url, times, out_root, llm):
+    folder, frames, new = take_frames(url, times, out_root)
+    for old in folder.glob("sheet*.jpg"):
+        old.unlink()
+    sheets = []
+    for start in range(0, len(frames), 9):
+        path = folder / f"sheet{start // 9 + 1}.jpg"
+        contact_sheet([p for _, p in frames[start:start + 9]], start + 1, path)
+        sheets.append((start + 1, path))
+    if llm is None:  # the calling model looks at the sheets first
+        for first, sheet in sheets:
+            print(sheet)
+            for n, (t, path) in enumerate(frames[first - 1:first + 8], first):
+                print(f"  {n}  [{clock(t)}]  {path}")
+        return
+
+    kept = []
+    for first, sheet in sheets:
+        last = min(first + 8, len(frames))
+        answer = llm.ask(tr("pick_prompt", first=first, last=last), 200, sheet)
+        for n in sorted({int(x) for x in re.findall(r"\d+", answer.split("\n\n")[0]) if first <= int(x) <= last}):
+            t, path = frames[n - 1]
+            reply = llm.ask(tr("check_prompt"), 200, path)
+            if reply.lstrip(" *\"'").upper().startswith("YES"):
+                kept.append((t, path, " ".join(reply.lstrip(" *\"'")[3:].lstrip(" .,:-*").split())))
+    keep = {path for _, path, _ in kept}
+    for path in [*(p for p in new if p not in keep), *(s for _, s in sheets)]:
+        path.unlink(missing_ok=True)
+    if not kept:
+        log(tr("nothing_kept"))
+    for t, path, text in kept:
+        print(f"[{clock(t)}]  {path}  {text}")
+
+
 def main():
     sys.stdout.reconfigure(encoding="utf-8")
     sys.stderr.reconfigure(encoding="utf-8")
     ap = argparse.ArgumentParser()
     ap.add_argument("urls", nargs="*", help=tr("help_urls"))
     ap.add_argument("--whisper", action="store_true", help=tr("help_whisper"))
+    ap.add_argument("--whisper-model", default="large-v3-turbo", help=tr("help_whisper_model"))
     ap.add_argument("--auto", action="store_true", help=tr("help_auto"))
     ap.add_argument("--out", default=str(HOME / "yt-summary"), help=tr("help_out"))
     ap.add_argument("--summary-model", default="caller", help=tr("help_model"))
     ap.add_argument("--summary-url", help=tr("help_url"))
     ap.add_argument("--gpu", help=tr("help_gpu"))
+    ap.add_argument("--capture", help=tr("help_capture"))
+    ap.add_argument("--capture-model", help=tr("help_capture_model"))
     args = ap.parse_args()
     out_root = Path(args.out)
+    if args.capture_model and args.capture is None:
+        ap.error("--capture-model needs --capture")
+    if args.capture is not None:
+        if len(args.urls) != 1:
+            ap.error("--capture takes exactly one URL")
+        times = parse_times(args.capture)
+        if not shutil.which("ffmpeg"):
+            sys.exit(tr("no_ffmpeg"))
+        llm = None
+        if args.capture_model:  # settle the model before downloading anything
+            url = args.summary_url or os.environ.get("YT_SUMMARY_URL")
+            wanted = None if args.capture_model == "local" else args.capture_model
+            rerun = f'"{short_url(args.urls[0])}" --capture "{",".join(map(clock, times))}" --out "{args.out}"'
+            llm = Server(*choose_server(url, wanted, rerun, "--capture-model", has_vision))
+            if urllib.parse.urlparse(llm.base).hostname not in ("127.0.0.1", "localhost", "::1"):
+                log(tr("remote", url=llm.base))
+        capture(clean_url(args.urls[0]), times, out_root, llm)
+        return
     if not args.urls:
         args.urls = input(tr("input_urls")).split()
     if not args.urls:
         ap.error(tr("no_urls"))
     rerun = " ".join([*(f'"{short_url(u)}"' for u in args.urls), *(["--auto"] if args.auto else []),
-                      *(["--whisper"] if args.whisper else []), f'--out "{args.out}"'])
+                      *(["--whisper"] if args.whisper else []), f"--whisper-model {args.whisper_model}",
+                      f'--out "{args.out}"'])
     llm = None
     if args.summary_model != "caller" or args.summary_url:
         # Settle the server before downloading anything from YouTube.
@@ -597,7 +787,7 @@ def main():
     videos, failed = [], 0
     for u in args.urls:
         try:
-            videos.append(fetch(clean_url(u), out_root, args.whisper, args.auto, pick_gpu))
+            videos.append(fetch(clean_url(u), out_root, args.whisper, args.auto, pick_gpu, args.whisper_model))
         except Exception as e:  # report it and go on with the other videos
             log(tr("video_failed", video=u, error=e))
             failed += 1
