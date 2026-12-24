@@ -1,4 +1,5 @@
 """Run with: python -m unittest discover tests"""
+import http.client
 import io
 import os
 import sys
@@ -126,6 +127,37 @@ class Tests(unittest.TestCase):
                 with self.assertRaises(SystemExit) as stop:
                     transcribe.choose_gpu(None)
         self.assertEqual(stop.exception.code, transcribe.ASK_GPU)
+
+    def test_broken_http_reply_is_not_a_crash(self):
+        def request(*args, **kwargs):
+            raise http.client.BadStatusLine("x")
+
+        with mock.patch.object(y, "request", request):
+            self.assertIsNone(y.context_size("b", "ollama", "m"))
+            self.assertFalse(y.has_vision("b", "ollama", "m"))
+            with self.assertRaises(RuntimeError):
+                FakeLLM(None).post("/p", {}, ())
+
+    def test_small_context_ends_with_a_message(self):
+        def main():
+            FakeLLM(None).set_ctx(2048)
+
+        with mock.patch.object(y, "main", main), self.assertRaises(SystemExit) as stop:
+            y.run()
+        self.assertEqual(stop.exception.code, y.tr("small_ctx", ctx=2048))
+
+    def test_failed_pick_removes_new_captures(self):
+        with tempfile.TemporaryDirectory() as out:
+            folder = Path(out)
+            old, new = folder / "old.jpg", folder / "new.jpg"
+            old.touch()
+            new.touch()
+            llm = mock.Mock(ask=mock.Mock(side_effect=RuntimeError("boom")))
+            with mock.patch.object(y, "take_frames", lambda *a: (folder, [(1, old), (2, new)], {new})), \
+                    mock.patch.object(y, "contact_sheet", lambda frames, first, path: path.touch()):
+                with self.assertRaises(RuntimeError):
+                    y.capture("u", [1, 2], folder, llm)
+            self.assertEqual([p.name for p in folder.iterdir()], ["old.jpg"])
 
 
 if __name__ == "__main__":
