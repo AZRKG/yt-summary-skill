@@ -65,4 +65,5 @@ PowerShell runs the `.ps1`, which keeps links with `&` whole (the `.cmd` would c
 - Of the supported servers, only llama.cpp's `llama-server` and LM Studio have been tried for real (LM Studio with one short video); the others are untested.
 - The GPU question has only been tested with a faked list of two GPUs.
 - There is no speaker separation.
-- Screen captures have been tried on one video (Qwen3.5-9B on llama.cpp for the local picking). Picking from the contact sheet worked well, but the local model's full-size check is unreliable: it drops useful screens and results differ between runs. The English check prompt is untested.
+- Screen captures have been tried on one video (Qwen3.5-9B on llama.cpp for the local picking). Picking from the contact sheet worked well, but the local model's full-size check is unreliable: it drops useful screens and results differ between runs. The English check prompt is untested. In one later run, Gemma 4 12B on llama.cpp kept all eight informative screens and dropped both talking-head ones.
+- With a local model, summaries can leave out figures (prices, durations) even when the transcript has them. In one test on a 25-minute video, Gemma 4 12B and E4B both did.
